@@ -100,16 +100,19 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case levelUpdateMsg:
 		levels := audio.ChannelLevels(msg)
-		if levels.Channel >= 0 && levels.Channel < maxChannels {
-			m.channels[levels.Channel] = channelState{
-				level: levels.Level,
-			}
-			m.lastUpdate = time.Now()
-			if levels.Channel >= m.maxChannelSeen {
-				m.maxChannelSeen = levels.Channel
-				m.channelCount = m.maxChannelSeen + 1
+		// Update all channels at once
+		for i, level := range levels.Levels {
+			if i < maxChannels {
+				m.channels[i] = channelState{
+					level: level,
+				}
+				if i >= m.maxChannelSeen {
+					m.maxChannelSeen = i
+					m.channelCount = m.maxChannelSeen + 1
+				}
 			}
 		}
+		m.lastUpdate = time.Now()
 		return m, waitForLevels()
 
 	case tickMsg:
@@ -166,7 +169,6 @@ func (m model) View() string {
 		// Display each channel
 		for i := 0; i < m.channelCount; i++ {
 			b.WriteString(renderChannel(i, m.channels[i]))
-			b.WriteString("\n")
 		}
 	}
 
@@ -245,10 +247,10 @@ func main() {
 		return
 	}
 
-	// Create level channel
-	globalLevelChan = make(chan audio.ChannelLevels, 100)
+	// Create level channel (small buffer since Swift throttles to 10 updates/sec)
+	globalLevelChan = make(chan audio.ChannelLevels, 10)
 
-	p := tea.NewProgram(initialModel(*deviceName))
+	p := tea.NewProgram(initialModel(*deviceName), tea.WithAltScreen())
 	if _, err := p.Run(); err != nil {
 		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 		os.Exit(1)

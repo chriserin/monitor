@@ -4,7 +4,7 @@ import Foundation
 
 // Global state for audio monitor
 private var gAudioMonitor: AudioInputMonitor?
-private var gLevelCallback: (@convention(c) (Int32, Float) -> Void)?
+private var gLevelCallback: (@convention(c) (UnsafePointer<Float>?, Int32) -> Void)?
 
 // Audio render callback function
 private func audioInputCallback(
@@ -17,29 +17,71 @@ private func audioInputCallback(
 ) -> OSStatus {
     let monitor = Unmanaged<AudioInputMonitor>.fromOpaque(inRefCon).takeUnretainedValue()
 
-    guard let bufferList = ioData else {
+    guard let outputBufferList = ioData else {
+        print("ERROR: No output buffer list")
         return noErr
     }
 
-    // Render from input (bus 1) into ioData buffers
+    // Allocate buffer list for input (may have different channel count than output)
+    let channelCount = monitor.channelCount
+    guard channelCount > 0 && channelCount <= 32 else {
+        print("ERROR: Invalid channel count: \(channelCount)")
+        return noErr
+    }
+
+    // Allocate AudioBufferList with enough space for all buffers
+    // AudioBufferList has 1 AudioBuffer inline, so we need space for (channelCount - 1) extra
+    let bufferListSize =
+        MemoryLayout<AudioBufferList>.size + (max(0, channelCount - 1))
+        * MemoryLayout<AudioBuffer>.size
+    let inputBufferList = UnsafeMutableRawPointer.allocate(
+        byteCount: bufferListSize,
+        alignment: MemoryLayout<AudioBufferList>.alignment
+    ).assumingMemoryBound(to: AudioBufferList.self)
+
+    inputBufferList.pointee.mNumberBuffers = UInt32(channelCount)
+
+    // Allocate buffers for each channel
+    let bytesPerBuffer = Int(inNumberFrames) * MemoryLayout<Float>.size
+    let bufferPtr = UnsafeMutableAudioBufferListPointer(inputBufferList)
+    for i in 0..<channelCount {
+        bufferPtr[i].mNumberChannels = 1  // Non-interleaved
+        bufferPtr[i].mDataByteSize = UInt32(bytesPerBuffer)
+        bufferPtr[i].mData = UnsafeMutableRawPointer.allocate(
+            byteCount: bytesPerBuffer,
+            alignment: MemoryLayout<Float>.alignment
+        )
+    }
+
+    defer {
+        // Clean up allocated buffers
+        let bufferPtr = UnsafeMutableAudioBufferListPointer(inputBufferList)
+        for i in 0..<channelCount {
+            bufferPtr[i].mData?.deallocate()
+        }
+        UnsafeMutableRawPointer(inputBufferList).deallocate()
+    }
+
+    // Render from input (bus 1) into our allocated buffers
     let status = AudioUnitRender(
         monitor.audioUnit!,
         ioActionFlags,
         inTimeStamp,
         1,  // Input element
         inNumberFrames,
-        bufferList
+        inputBufferList
     )
 
     if status == noErr {
         // Process the audio data
-        monitor.processAudioBuffer(bufferList, frameCount: Int(inNumberFrames))
+        monitor.processAudioBuffer(inputBufferList, frameCount: Int(inNumberFrames))
+    } else {
+        // NOTE: There are often transient errors here when no input is available
     }
-    // Silently ignore errors (typically hardware startup timing issues)
 
-    // Return silence (we're not outputting to speakers)
-    let buffers = UnsafeMutableAudioBufferListPointer(bufferList)
-    for buffer in buffers {
+    // Return silence to output (we're not outputting to speakers)
+    let outputBuffers = UnsafeMutableAudioBufferListPointer(outputBufferList)
+    for buffer in outputBuffers {
         if let data = buffer.mData {
             memset(data, 0, Int(buffer.mDataByteSize))
         }
@@ -246,7 +288,7 @@ class AudioInputMonitor {
             }
         }
 
-        // Get the current stream format from the audio unit
+        // Get the current stream format to learn sample rate
         var asbd = AudioStreamBasicDescription()
         var propertySize = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
         status = AudioUnitGetProperty(
@@ -264,7 +306,55 @@ class AudioInputMonitor {
             )
         }
 
-        // Accept whatever format the system provides
+        // Create a new format with the device's full channel count
+        var desiredFormat = AudioStreamBasicDescription(
+            mSampleRate: asbd.mSampleRate,
+            mFormatID: kAudioFormatLinearPCM,
+            mFormatFlags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked
+                | kAudioFormatFlagIsNonInterleaved,
+            mBytesPerPacket: UInt32(MemoryLayout<Float>.size),
+            mFramesPerPacket: 1,
+            mBytesPerFrame: UInt32(MemoryLayout<Float>.size),
+            mChannelsPerFrame: UInt32(channelCount),
+            mBitsPerChannel: 32,
+            mReserved: 0
+        )
+
+        // Set the format on the input element
+        status = AudioUnitSetProperty(
+            au,
+            kAudioUnitProperty_StreamFormat,
+            kAudioUnitScope_Output,
+            1,  // Input element
+            &desiredFormat,
+            UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
+        )
+        guard status == noErr else {
+            throw NSError(
+                domain: "AudioInputMonitor", code: Int(status),
+                userInfo: [
+                    NSLocalizedDescriptionKey:
+                        "Failed to set stream format with \(channelCount) channels"
+                ]
+            )
+        }
+
+        // Verify what format was actually set
+        status = AudioUnitGetProperty(
+            au,
+            kAudioUnitProperty_StreamFormat,
+            kAudioUnitScope_Output,
+            1,
+            &asbd,
+            &propertySize
+        )
+        guard status == noErr else {
+            throw NSError(
+                domain: "AudioInputMonitor", code: Int(status),
+                userInfo: [NSLocalizedDescriptionKey: "Failed to verify stream format"]
+            )
+        }
+
         channelCount = Int(asbd.mChannelsPerFrame)
         isNonInterleaved = (asbd.mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0
 
@@ -407,14 +497,21 @@ class AudioInputMonitor {
         guard let callback = gLevelCallback else { return }
         guard !channelBuffers.isEmpty else { return }
 
-        // Send levels for each channel
-        for (channelIndex, buffer) in channelBuffers.enumerated() {
-            // Use all samples in buffer (most recent windowMs worth)
+        // Calculate dB for all channels
+        var levels: [Float] = []
+        for buffer in channelBuffers {
             let rms = calculateRMS(buffer)
             let db = rmsToDecibels(rms)
+            levels.append(db)
+        }
 
-            // Send to callback
-            callback(Int32(channelIndex), db)
+        // Ensure we have data
+        guard !levels.isEmpty else { return }
+
+        // Send all levels in one callback (callback must complete synchronously)
+        levels.withUnsafeBufferPointer { bufferPtr in
+            guard let ptr = bufferPtr.baseAddress else { return }
+            callback(ptr, Int32(levels.count))
         }
     }
 }
@@ -463,7 +560,7 @@ public func SwiftAudio_stop() -> Int32 {
 
 @_cdecl("SwiftAudio_setLevelCallback")
 public func SwiftAudio_setLevelCallback(
-    _ callback: @escaping @convention(c) (Int32, Float) -> Void
+    _ callback: @escaping @convention(c) (UnsafePointer<Float>?, Int32) -> Void
 ) {
     gLevelCallback = callback
 }

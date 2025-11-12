@@ -6,11 +6,11 @@ package audio
 #include <stdlib.h>
 
 // Forward declare the Go callback
-extern void goLevelCallback(int channel, float db);
+extern void goLevelCallback(float* levels, int count);
 
 // C wrapper function that will be passed to Swift
-static void cLevelCallback(int channel, float db) {
-    goLevelCallback(channel, db);
+static void cLevelCallback(float* levels, int count) {
+    goLevelCallback(levels, count);
 }
 
 // Helper function to get the function pointer
@@ -22,7 +22,7 @@ static void* getCLevelCallback() {
 extern int SwiftAudio_init(void);
 extern int SwiftAudio_start(const char* deviceName);
 extern int SwiftAudio_stop(void);
-extern void SwiftAudio_setLevelCallback(void (*callback)(int, float));
+extern void SwiftAudio_setLevelCallback(void (*callback)(float*, int));
 extern char* SwiftAudio_getInputDevices(void);
 */
 import "C"
@@ -32,22 +32,40 @@ import (
 	"unsafe"
 )
 
-// ChannelLevels represents audio levels for a single channel
+// ChannelLevels represents audio levels for all channels
 type ChannelLevels struct {
-	Channel int
-	Level   float32 // dB level
+	Levels []float32 // dB level per channel
 }
 
 // Global channel for level notifications
 var levelChan chan ChannelLevels
 
 //export goLevelCallback
-func goLevelCallback(channel C.int, db C.float) {
-	if levelChan != nil {
-		levelChan <- ChannelLevels{
-			Channel: int(channel),
-			Level:   float32(db),
+func goLevelCallback(levels *C.float, count C.int) {
+	defer func() {
+		if r := recover(); r != nil {
+			fmt.Printf("PANIC in goLevelCallback: %v\n", r)
 		}
+	}()
+
+	if levelChan == nil || levels == nil {
+		return
+	}
+
+	// Convert C array to Go slice (copy data immediately while pointer is valid)
+	goLevels := make([]float32, int(count))
+	cLevels := unsafe.Slice(levels, int(count))
+	for i, v := range cLevels {
+		goLevels[i] = float32(v)
+	}
+
+	// Non-blocking send - drop data if channel is full
+	// This is critical because we're being called from a real-time audio thread
+	select {
+	case levelChan <- ChannelLevels{Levels: goLevels}:
+		// Data sent successfully
+	default:
+		// Channel full, drop this update (audio thread must not block)
 	}
 }
 
